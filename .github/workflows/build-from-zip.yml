@@ -1,4 +1,4 @@
-name: Universal ZIP to APK Factory
+name: Universal ZIP-to-APK Factory
 
 on:
   push:
@@ -10,63 +10,66 @@ jobs:
   build-apk:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Repository
+      - name: Checkout Repository (Full History)
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Find, Extract & Read App Version
-        id: meta
+      - name: Detect & Unzip Latest Uploaded ZIP
+        id: detect
+        shell: bash
         run: |
-          ZIP_FILE=$(git -c core.quotepath=false diff-tree --no-commit-id --name-only -r HEAD -- '*.zip' | head -n 1 | tr -d '"')
-          if [ -z "$ZIP_FILE" ] || [ ! -f "$ZIP_FILE" ]; then
-            ZIP_FILE=$(git -c core.quotepath=false log --diff-filter=AM --pretty=format: --name-only -- '*.zip' | awk 'NF' | head -n 1 | tr -d '"')
+          set -e
+          # 1) Pehle check karo latest commit me kaunsi .zip add/update hui hai
+          TARGET_ZIP=$(git diff-tree --no-commit-id --name-only -r HEAD | grep -i '\.zip$' | head -n 1 || true)
+
+          # 2) Agar manual run hai toh Git commit time ke hisaab se sabse nayi .zip lo
+          if [ -z "$TARGET_ZIP" ] || [ ! -f "$TARGET_ZIP" ]; then
+            TARGET_ZIP=$(find . -maxdepth 3 -type f -iname "*.zip" ! -path "./.git/*" | while read -r f; do
+              ts=$(git log -1 --format="%ct" -- "$f" 2>/dev/null || echo 0)
+              echo "$ts $f"
+            done | sort -rn | head -n 1 | cut -d' ' -f2-)
           fi
-          if [ -z "$ZIP_FILE" ] || [ ! -f "$ZIP_FILE" ]; then
-            ZIP_FILE=$(find . -name '*.zip' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)
-          fi
-          if [ -z "$ZIP_FILE" ] || [ ! -f "$ZIP_FILE" ]; then
-            echo "No .zip file found in repo!"
+
+          if [ -z "$TARGET_ZIP" ] || [ ! -f "$TARGET_ZIP" ]; then
+            echo "❌ Koi bhi .zip file repo me nahi mili!"
             exit 1
           fi
 
-          rm -rf _build_src _out && mkdir -p _build_src _out
-          unzip -o "$ZIP_FILE" -d _build_src
+          echo "✅ Selected ZIP: $TARGET_ZIP"
+          rm -rf _build_src && mkdir -p _build_src
+          unzip -qo "$TARGET_ZIP" -d _build_src
 
-          SETTINGS_FILE=$(find _build_src -maxdepth 3 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1)
-          if [ -z "$SETTINGS_FILE" ]; then
-            echo "Could not find settings.gradle(.kts) inside $ZIP_FILE!"
+          # Android project root auto-detect (chahe ZIP ke andar subfolder ho ya na ho)
+          PROJ_DIR=$(find _build_src -maxdepth 3 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1 | xargs -r dirname)
+          if [ -z "$PROJ_DIR" ]; then
+            echo "❌ ZIP ke andar settings.gradle(.kts) nahi mila!"
             exit 1
           fi
-          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+          echo "📁 Project Root: $PROJ_DIR"
 
-          APP_LABEL=$(grep -oE '<string name="app_name">[^<]+' "$PROJECT_DIR/app/src/main/res/values/strings.xml" 2>/dev/null | head -n 1 | sed 's/.*>//' | tr ' ' '-' | tr -cd 'A-Za-z0-9._-')
-          [ -z "$APP_LABEL" ] && APP_LABEL=$(basename "$ZIP_FILE" .zip | tr -cd 'A-Za-z0-9._-')
+          # App Name, Version Name, Version Code auto-extract
+          APP_NAME=$(grep -oPm1 '(?<=name="app_name">)[^<]+' "$PROJ_DIR/app/src/main/res/values/strings.xml" 2>/dev/null || basename "$TARGET_ZIP" .zip)
+          APP_NAME_SAFE=$(echo "$APP_NAME" | tr ' /:' '---' | tr -cd 'A-Za-z0-9._-')
+          VER_NAME=$(grep -oPm1 'versionName\s*=?\s*"\K[^"]+' "$PROJ_DIR/app/build.gradle.kts" "$PROJ_DIR/app/build.gradle" 2>/dev/null | head -n 1 || echo "1.0.0")
+          VER_CODE=$(grep -oPm1 'versionCode\s*=?\s*\K[0-9]+' "$PROJ_DIR/app/build.gradle.kts" "$PROJ_DIR/app/build.gradle" 2>/dev/null | head -n 1 || echo "1")
+          APP_ID=$(grep -oPm1 'applicationId\s*=?\s*"\K[^"]+' "$PROJ_DIR/app/build.gradle.kts" "$PROJ_DIR/app/build.gradle" 2>/dev/null | head -n 1 || echo "unknown.app")
 
-          APP_ID=$(grep -oE 'applicationId[[:space:]]*=?[[:space:]]*["'\''][^"'\'']+' "$PROJECT_DIR/app/build.gradle"* 2>/dev/null | head -n 1 | sed -E 's/.*["'\'']//')
-          VER_NAME=$(grep -oE 'versionName[[:space:]]*=?[[:space:]]*["'\''][^"'\'']+' "$PROJECT_DIR/app/build.gradle"* 2>/dev/null | head -n 1 | sed -E 's/.*["'\'']//')
-          VER_CODE=$(grep -oE 'versionCode[[:space:]]*=?[[:space:]]*[0-9]+' "$PROJECT_DIR/app/build.gradle"* 2>/dev/null | head -n 1 | grep -oE '[0-9]+')
-
-          [ -z "$APP_ID" ] && APP_ID="unknown"
-          [ -z "$VER_NAME" ] && VER_NAME="1.0.0"
-          [ -z "$VER_CODE" ] && VER_CODE="1"
-
-          TAG="${APP_LABEL}-v${VER_NAME}-b${VER_CODE}-run${GITHUB_RUN_NUMBER}"
-          echo "Detected: $TAG ($APP_ID) from $ZIP_FILE"
-
-          echo "zip_file=$ZIP_FILE" >> "$GITHUB_OUTPUT"
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "app_label=$APP_LABEL" >> "$GITHUB_OUTPUT"
-          echo "app_id=$APP_ID" >> "$GITHUB_OUTPUT"
+          echo "zip_file=$TARGET_ZIP" >> "$GITHUB_OUTPUT"
+          echo "proj_dir=$PROJ_DIR" >> "$GITHUB_OUTPUT"
+          echo "app_name=$APP_NAME" >> "$GITHUB_OUTPUT"
+          echo "app_name_safe=$APP_NAME_SAFE" >> "$GITHUB_OUTPUT"
           echo "ver_name=$VER_NAME" >> "$GITHUB_OUTPUT"
           echo "ver_code=$VER_CODE" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "app_id=$APP_ID" >> "$GITHUB_OUTPUT"
+
+          echo "📦 Detected: $APP_NAME v$VER_NAME (Build $VER_CODE) | $APP_ID"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
-          distribution: temurin
-          java-version: 17
+          java-version: '17'
+          distribution: 'temurin'
 
       - name: Setup Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
@@ -74,50 +77,60 @@ jobs:
           gradle-version: '8.7'
 
       - name: Accept Android SDK Licenses
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+        run: yes | sdkmanager --licenses > /dev/null || true
 
       - name: Build Debug & Release APKs
-        working-directory: ${{ steps.meta.outputs.project_dir }}
+        working-directory: ${{ steps.detect.outputs.proj_dir }}
+        shell: bash
         run: |
-          gradle assembleDebug --no-daemon --stacktrace
-          gradle assembleRelease --no-daemon --stacktrace
+          set +e
+          gradle assembleDebug assembleRelease --no-daemon --console=plain 2>&1 | tee build_output.log
+          STATUS=${PIPESTATUS[0]}
+          if [ "$STATUS" -ne 0 ]; then
+            echo ""
+            echo "================ EXACT ERROR SUMMARY ================"
+            grep -E "^e:|^FAILURE:|What went wrong:|> Compilation error|> Task .* FAILED" build_output.log | tail -n 30 || tail -n 40 build_output.log
+            echo "====================================================="
+            exit "$STATUS"
+          fi
 
       - name: Rename APKs & Write Build Summary
+        id: pkg
+        shell: bash
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          PROJ="${{ steps.meta.outputs.project_dir }}"
+          set -e
+          PROJ="${{ steps.detect.outputs.proj_dir }}"
+          PREFIX="${{ steps.detect.outputs.app_name_safe }}-v${{ steps.detect.outputs.ver_name }}-b${{ steps.detect.outputs.ver_code }}-run${{ github.run_number }}"
+          mkdir -p _dist
 
           DEBUG_SRC=$(find "$PROJ/app/build/outputs/apk/debug" -name "*.apk" | head -n 1)
           REL_SRC=$(find "$PROJ/app/build/outputs/apk/release" -name "*.apk" | head -n 1)
 
-          cp "$DEBUG_SRC" "_out/${TAG}-debug.apk"
-          cp "$REL_SRC" "_out/${TAG}-release-unsigned.apk"
+          cp "$DEBUG_SRC" "_dist/${PREFIX}-debug.apk"
+          cp "$REL_SRC" "_dist/${PREFIX}-release-unsigned.apk"
 
-          DEBUG_SIZE=$(du -h "_out/${TAG}-debug.apk" | cut -f1)
-          REL_SIZE=$(du -h "_out/${TAG}-release-unsigned.apk" | cut -f1)
+          echo "debug_name=${PREFIX}-debug" >> "$GITHUB_OUTPUT"
+          echo "release_name=${PREFIX}-release-unsigned" >> "$GITHUB_OUTPUT"
 
           {
-            echo "## Build Summary: ${{ steps.meta.outputs.app_label }} v${{ steps.meta.outputs.ver_name }}"
+            echo "## ✅ APK Build Ready"
             echo "| Field | Value |"
-            echo "| :--- | :--- |"
-            echo "| **App Name** | ${{ steps.meta.outputs.app_label }} |"
-            echo "| **Version** | v${{ steps.meta.outputs.ver_name }} (Build ${{ steps.meta.outputs.ver_code }}) |"
-            echo "| **Package ID** | \`${{ steps.meta.outputs.app_id }}\` |"
-            echo "| **Source ZIP** | \`${{ steps.meta.outputs.zip_file }}\` |"
-            echo "| **Debug APK** | \`${TAG}-debug.apk\` (${DEBUG_SIZE}) |"
-            echo "| **Release APK** | \`${TAG}-release-unsigned.apk\` (${REL_SIZE}) |"
+            echo "|---|---|"
+            echo "| **App** | ${{ steps.detect.outputs.app_name }} |"
+            echo "| **Version** | v${{ steps.detect.outputs.ver_name }} (Build ${{ steps.detect.outputs.ver_code }}) |"
+            echo "| **Package ID** | \`${{ steps.detect.outputs.app_id }}\` |"
+            echo "| **Source ZIP** | \`${{ steps.detect.outputs.zip_file }}\` |"
+            echo "| **Debug APK** | \`${PREFIX}-debug.apk\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.meta.outputs.tag }}-debug
-          path: _out/*-debug.apk
-          retention-days: 30
+          name: ${{ steps.pkg.outputs.debug_name }}
+          path: _dist/*-debug.apk
 
       - name: Upload Release APK (Unsigned)
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.meta.outputs.tag }}-release-unsigned
-          path: _out/*-release-unsigned.apk
-          retention-days: 30
+          name: ${{ steps.pkg.outputs.release_name }}
+          path: _dist/*-release-unsigned.apk
