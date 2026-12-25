@@ -20,10 +20,8 @@ jobs:
         shell: bash
         run: |
           set -e
-          # 1) Pehle check karo latest commit me kaunsi .zip add/update hui hai
           TARGET_ZIP=$(git diff-tree --no-commit-id --name-only -r HEAD | grep -i '\.zip$' | head -n 1 || true)
 
-          # 2) Agar manual run hai toh Git commit time ke hisaab se sabse nayi .zip lo
           if [ -z "$TARGET_ZIP" ] || [ ! -f "$TARGET_ZIP" ]; then
             TARGET_ZIP=$(find . -maxdepth 3 -type f -iname "*.zip" ! -path "./.git/*" | while read -r f; do
               ts=$(git log -1 --format="%ct" -- "$f" 2>/dev/null || echo 0)
@@ -40,7 +38,6 @@ jobs:
           rm -rf _build_src && mkdir -p _build_src
           unzip -qo "$TARGET_ZIP" -d _build_src
 
-          # Android project root auto-detect (chahe ZIP ke andar subfolder ho ya na ho)
           PROJ_DIR=$(find _build_src -maxdepth 3 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1 | xargs -r dirname)
           if [ -z "$PROJ_DIR" ]; then
             echo "❌ ZIP ke andar settings.gradle(.kts) nahi mila!"
@@ -48,12 +45,19 @@ jobs:
           fi
           echo "📁 Project Root: $PROJ_DIR"
 
-          # App Name, Version Name, Version Code auto-extract
-          APP_NAME=$(grep -oPm1 '(?<=name="app_name">)[^<]+' "$PROJ_DIR/app/src/main/res/values/strings.xml" 2>/dev/null || basename "$TARGET_ZIP" .zip)
+          GRADLE_FILE="$PROJ_DIR/app/build.gradle.kts"
+          [ ! -f "$GRADLE_FILE" ] && GRADLE_FILE="$PROJ_DIR/app/build.gradle"
+
+          APP_NAME=$(grep -hoPm1 '(?<=name="app_name">)[^<]+' "$PROJ_DIR/app/src/main/res/values/strings.xml" 2>/dev/null | tr -d '\r\n' || true)
+          [ -z "$APP_NAME" ] && APP_NAME=$(basename "$TARGET_ZIP" .zip)
           APP_NAME_SAFE=$(echo "$APP_NAME" | tr ' /:' '---' | tr -cd 'A-Za-z0-9._-')
-          VER_NAME=$(grep -oPm1 'versionName\s*=?\s*"\K[^"]+' "$PROJ_DIR/app/build.gradle.kts" "$PROJ_DIR/app/build.gradle" 2>/dev/null | head -n 1 || echo "1.0.0")
-          VER_CODE=$(grep -oPm1 'versionCode\s*=?\s*\K[0-9]+' "$PROJ_DIR/app/build.gradle.kts" "$PROJ_DIR/app/build.gradle" 2>/dev/null | head -n 1 || echo "1")
-          APP_ID=$(grep -oPm1 'applicationId\s*=?\s*"\K[^"]+' "$PROJ_DIR/app/build.gradle.kts" "$PROJ_DIR/app/build.gradle" 2>/dev/null | head -n 1 || echo "unknown.app")
+
+          VER_NAME=$(grep -hoPm1 'versionName\s*=?\s*"\K[^"]+' "$GRADLE_FILE" 2>/dev/null | tr -d '\r\n' || true)
+          VER_CODE=$(grep -hoPm1 'versionCode\s*=?\s*\K[0-9]+' "$GRADLE_FILE" 2>/dev/null | tr -d '\r\n' || true)
+          APP_ID=$(grep -hoPm1 'applicationId\s*=?\s*"\K[^"]+' "$GRADLE_FILE" 2>/dev/null | tr -d '\r\n' || true)
+          [ -z "$VER_NAME" ] && VER_NAME="1.0.0"
+          [ -z "$VER_CODE" ] && VER_CODE="1"
+          [ -z "$APP_ID" ] && APP_ID="unknown.app"
 
           echo "zip_file=$TARGET_ZIP" >> "$GITHUB_OUTPUT"
           echo "proj_dir=$PROJ_DIR" >> "$GITHUB_OUTPUT"
